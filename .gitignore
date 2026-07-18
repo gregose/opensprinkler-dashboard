@@ -1,0 +1,29 @@
+# Property map / site images (contain address/layout)
+assets/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+
+# ...except the curated README screenshots (no location data)
+!images/*.png
+
+# HA sensitive files
+secrets.yaml
+.storage/
+home-assistant_v2.db*
+*.db-shm
+*.db-wal
+
+# Ecowitt / weather coordinates
+packages/weather_location*.yaml
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Dev screenshots (may show property/zone details)
+screenshots/

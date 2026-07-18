@@ -1,0 +1,57 @@
+script:
+  opensprinkler_run_station:
+    alias: "OpenSprinkler Run Station"
+    description: >
+      Runs a station for the duration set in input_number.opensprinkler_manual_duration.
+      Used by dashboard tap actions — server-side evaluation ensures run_seconds is int.
+    fields:
+      station_entity:
+        description: "Station switch entity ID"
+        example: "switch.opensprinkler_s01_station_enabled"
+    sequence:
+      # Derive the matching status sensor from the passed enable-switch entity.
+      - variables:
+          status_entity: >
+            {{ station_entity | replace('switch.', 'sensor.') | replace('_station_enabled', '_station_status') }}
+      # Only queue an ENABLED, currently-idle station. A disabled station reads
+      # as idle too, so also require the enable switch to be on — otherwise a
+      # disabled zone could be queued. Already running/queued stations are
+      # rejected by OpenSprinkler, so skipping them is a safe no-op. Idle+enabled
+      # stations still queue mid-program via queue_option: append.
+      - if:
+          - condition: template
+            value_template: >
+              {{ is_state(station_entity, 'on')
+                 and states(status_entity) in ['idle', 'unknown', 'unavailable'] }}
+        then:
+          # queue_option: append routes through the run-once/queue mechanism so the
+          # station queues even while a program is running. Use 'preempt' instead
+          # to make a manual tap jump ahead and run next.
+          - action: opensprinkler.run_station
+            target:
+              entity_id: "{{ station_entity }}"
+            data:
+              run_seconds: "{{ (states('input_number.opensprinkler_manual_duration') | int(10)) * 60 }}"
+              queue_option: append
+
+  opensprinkler_clear_and_run_station:
+    alias: "OpenSprinkler Clear & Run Station"
+    description: >
+      Stops everything currently running, then immediately runs the specified station
+      for the duration set in input_number.opensprinkler_manual_duration.
+      Used by the Zones page hold action.
+    fields:
+      station_entity:
+        description: "Station switch entity ID"
+        example: "switch.opensprinkler_s01_station_enabled"
+    sequence:
+      - action: opensprinkler.stop
+        target:
+          entity_id: switch.opensprinkler_enabled
+      - delay:
+          milliseconds: 500
+      - action: opensprinkler.run_station
+        target:
+          entity_id: "{{ station_entity }}"
+        data:
+          run_seconds: "{{ (states('input_number.opensprinkler_manual_duration') | int(10)) * 60 }}"

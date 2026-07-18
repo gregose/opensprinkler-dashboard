@@ -1,0 +1,545 @@
+##############################################################
+# OpenSprinkler Dashboard  (YAML-mode Lovelace)
+# See README.md for full setup.
+#
+# Custom cards (frontend resources):
+#   - custom:osd-*            → www/opensprinkler-dashboard.js (this repo)
+#   - mushroom                (piitaya/lovelace-mushroom)
+#   - button-card             (custom-cards/button-card)
+#   - auto-entities           (thomasloven/lovelace-auto-entities)
+#
+# Helper:
+#   input_number.opensprinkler_manual_duration  (min 1, max 60, step 1, unit min)
+#
+# Scripts (packages/opensprinkler_scripts.yaml):
+#   - script.opensprinkler_run_station
+#   - script.opensprinkler_clear_and_run_station
+##############################################################
+
+title: OpenSprinkler
+
+views:
+
+  # ============================================================
+  # NOW — chips · controls · running/queue
+  # ============================================================
+  - title: Now
+    path: now
+    icon: mdi:water-check
+    cards:
+      - type: vertical-stack
+        cards:
+
+          # Invisible: toasts "X added to queue" when a station queues while
+          # this tab is active. (Also on the Manual tab — see below.)
+          - type: custom:osd-toast-watcher
+
+          # ── Status chips ────────────────────────────────────────
+          - type: custom:mushroom-chips-card
+            chips:
+              # Operation enable — OpenSprinkler's master on/off (tap to toggle).
+              # Also folds in connectivity: when the integration can't reach the
+              # controller the switch reads 'unavailable' → show "Offline". (No
+              # separate connectivity pill — it wrapped the row and everything
+              # else already reads unknown when offline.)
+              - type: template
+                entity: switch.opensprinkler_enabled
+                icon: >
+                  {% set s = states('switch.opensprinkler_enabled') %}
+                  {% if s == 'unavailable' %}mdi:lan-disconnect
+                  {% elif s == 'on' %}mdi:power{% else %}mdi:power-off{% endif %}
+                icon_color: >
+                  {% set s = states('switch.opensprinkler_enabled') %}
+                  {% if s == 'unavailable' %}grey{% elif s == 'on' %}green{% else %}red{% endif %}
+                content: >
+                  {% set s = states('switch.opensprinkler_enabled') %}
+                  {% if s == 'unavailable' %}Offline{% elif s == 'on' %}Enabled{% else %}Disabled{% endif %}
+                tap_action:
+                  action: toggle
+
+              - type: template
+                icon: >
+                  {{ 'mdi:weather-rainy' if is_state('binary_sensor.opensprinkler_rain_delay_active', 'on') else 'mdi:weather-sunny' }}
+                icon_color: >
+                  {{ 'blue' if is_state('binary_sensor.opensprinkler_rain_delay_active', 'on') else 'grey' }}
+                content: >
+                  {{ 'Rain Delay' if is_state('binary_sensor.opensprinkler_rain_delay_active', 'on') else 'No Delay' }}
+                tap_action:
+                  action: more-info
+                  entity: sensor.opensprinkler_rain_delay_stop_time
+
+              - type: template
+                icon: mdi:water-percent
+                icon_color: >
+                  {% set wl = states('sensor.opensprinkler_water_level') | int(100) %}
+                  {% if wl >= 80 %}blue{% elif wl >= 40 %}green{% else %}orange{% endif %}
+                content: >
+                  {{ states('sensor.opensprinkler_water_level') }}%
+
+              - type: template
+                icon: mdi:lightning-bolt
+                icon_color: >
+                  {% set ma = states('sensor.opensprinkler_current_draw') | int(0) %}
+                  {{ 'green' if ma > 0 else 'grey' }}
+                content: >
+                  {{ states('sensor.opensprinkler_current_draw') }} mA
+
+          # ── Controls ──────────────────────────────────────────────
+          - type: horizontal-stack
+            cards:
+              - type: custom:button-card
+                entity: switch.opensprinkler_enabled
+                name: Stop All
+                icon: mdi:stop-circle-outline
+                styles:
+                  card:
+                    - background: var(--card-background-color)
+                    - border: 1px solid var(--divider-color)
+                    - border-radius: 8px
+                    - padding: 10px 0
+                    - opacity: |
+                        [[[
+                          for (var i = 1; i <= 24; i++) {
+                            var sid = i < 10 ? '0' + i : '' + i;
+                            var sst = states['sensor.opensprinkler_s' + sid + '_station_status'];
+                            if (sst && sst.state !== 'idle') return '1';
+                          }
+                          return '0.35';
+                        ]]]
+                    - color: |
+                        [[[
+                          for (var i = 1; i <= 24; i++) {
+                            var sid = i < 10 ? '0' + i : '' + i;
+                            var sst = states['sensor.opensprinkler_s' + sid + '_station_status'];
+                            if (sst && sst.state !== 'idle') return 'var(--error-color)';
+                          }
+                          return 'var(--disabled-text-color)';
+                        ]]]
+                tap_action:
+                  action: call-service
+                  service: opensprinkler.stop
+                  target:
+                    entity_id: switch.opensprinkler_enabled
+
+              - type: custom:button-card
+                entity: binary_sensor.opensprinkler_paused
+                name: "[[[ return entity.state === 'on' ? 'Resume' : 'Pause'; ]]]"
+                icon: "[[[ return entity.state === 'on' ? 'mdi:play-circle-outline' : 'mdi:pause-circle-outline'; ]]]"
+                styles:
+                  card:
+                    - background: var(--card-background-color)
+                    - border: 1px solid var(--divider-color)
+                    - border-radius: 8px
+                    - padding: 10px 0
+                    - opacity: |
+                        [[[
+                          for (var i = 1; i <= 24; i++) {
+                            var sid = i < 10 ? '0' + i : '' + i;
+                            var sst = states['sensor.opensprinkler_s' + sid + '_station_status'];
+                            if (sst && sst.state !== 'idle') return '1';
+                          }
+                          return '0.35';
+                        ]]]
+                    - color: |
+                        [[[
+                          if (entity.state === 'on') return 'var(--success-color)';
+                          for (var i = 1; i <= 24; i++) {
+                            var sid = i < 10 ? '0' + i : '' + i;
+                            var sst = states['sensor.opensprinkler_s' + sid + '_station_status'];
+                            if (sst && sst.state !== 'idle') return 'var(--warning-color)';
+                          }
+                          return 'var(--disabled-text-color)';
+                        ]]]
+                tap_action:
+                  action: call-service
+                  service: opensprinkler.pause_stations
+                  service_data:
+                    pause_duration: "[[[ return entity.state === 'on' ? 0 : 3600; ]]]"
+                  target:
+                    entity_id: switch.opensprinkler_enabled
+
+          # ── Headline — custom card (client-side, matches running/queue) ──
+          # Active → running program (or "Manual run") + zone count/started time.
+          # Idle → most recent completed run. Instant, so it can't disagree with
+          # the running card during transitions the way a server-side card did.
+          - type: custom:osd-status-card
+
+          # ── Running station — custom card (client-side per-second tick) ──
+          # www/opensprinkler-dashboard.js runs its own setInterval (like
+          # timer-bar-card) → smooth countdown + bar, clean name, spinning icon,
+          # Paused / Complete states. Self-hides when idle. No tick sensor needed.
+          - type: custom:osd-running-card
+
+          # ── Queue — custom card (aligned HTML table, sorted by run time) ──
+          # Self-hides when the queue is empty.
+          - type: custom:osd-queue-card
+
+          # ── Next scheduled — custom card, real computed next-run dates ──
+          # Replicates the firmware's day-match (weekly bitmask / interval /
+          # odd-even) + start time to compute each enabled program's actual next
+          # run. Self-hides when no program is enabled. See www/opensprinkler-dashboard.js.
+          - type: custom:osd-next-card
+
+
+  # ============================================================
+  # ZONES + PROGRAMS
+  # Each section wrapped in vertical-stack so the header always
+  # stays with its grid regardless of masonry column count.
+  # ============================================================
+  - title: Manual
+    path: manual
+    icon: mdi:sprinkler
+    cards:
+
+      # ── Programs (top) ───────────────────────────────────────────
+      - type: vertical-stack
+        cards:
+
+          # Invisible: fires the "X added to queue" toast when you tap a zone
+          # or run a program on THIS tab (only the active tab gets updates).
+          - type: custom:osd-toast-watcher
+
+          - type: custom:mushroom-title-card
+            title: Programs
+            subtitle: "Tap: run now  ·  Hold: enable/disable"
+
+          - type: custom:auto-entities
+            card:
+              type: grid
+              columns: 2
+              square: false
+            card_param: cards
+            filter:
+              include:
+                - integration: opensprinkler
+                  entity_id: "switch.*_program_enabled"
+                  options:
+                    type: custom:button-card
+                    entity: this.entity_id
+                    show_icon: true
+                    icon: "[[[ return entity.state === 'on' ? 'mdi:calendar-check' : 'mdi:calendar-remove'; ]]]"
+                    name: |
+                      [[[
+                        var prefix = entity.entity_id.replace(/^switch\./, '').replace(/_program_enabled$/, '');
+                        var nameEnt = states['text.' + prefix + '_program_name'];
+                        return (nameEnt && nameEnt.state) ? nameEnt.state : prefix.replace(/_/g, ' ');
+                      ]]]
+                    label: |
+                      [[[
+                        // Run-once info: how many zones this program waters and
+                        // the total runtime. Start time is irrelevant for a
+                        // manual run, so it's omitted.
+                        var prefix = entity.entity_id.replace(/^switch\./, '').replace(/_program_enabled$/, '');
+                        var totalMins = 0;
+                        var stations = 0;
+                        for (var i = 1; i <= 24; i++) {
+                          var sid = i < 10 ? '0' + i : '' + i;
+                          var e = states['number.' + prefix + '_s' + sid + '_station_duration'];
+                          var v = (e && e.state) ? (parseFloat(e.state) || 0) : 0;
+                          if (v > 0) { totalMins += v; stations += 1; }
+                        }
+                        var hh = Math.floor(totalMins / 60);
+                        var mm = Math.round(totalMins % 60);
+                        var dur = hh > 0 ? (hh + 'h' + (mm > 0 ? ' ' + mm + 'm' : '')) : (mm + 'm');
+                        var parts = [stations + (stations === 1 ? ' zone' : ' zones')];
+                        if (totalMins > 0) parts.push('~' + dur);
+                        if (entity.state !== 'on') parts.push('Disabled');
+                        return parts.join('  ·  ');
+                      ]]]
+                    show_label: true
+                    haptic: success
+                    styles:
+                      card:
+                        - text-align: center
+                        - padding: 14px 8px 10px
+                        - opacity: "[[[ return entity.state === 'on' ? '1' : '0.5'; ]]]"
+                      icon:
+                        - color: "[[[ return entity.state === 'on' ? 'var(--primary-color)' : 'var(--disabled-text-color)'; ]]]"
+                        - width: 28px
+                        - height: 28px
+                      name:
+                        - font-size: 0.82rem
+                        - font-weight: "700"
+                        - white-space: nowrap
+                        - overflow: hidden
+                        - text-overflow: ellipsis
+                        - max-width: 100%
+                      label:
+                        - font-size: 0.68rem
+                        - color: var(--secondary-text-color)
+                        - margin-top: 3px
+                    tap_action:
+                      action: call-service
+                      service: opensprinkler.run_program
+                      service_data:
+                        entity_id: "[[[ return entity.entity_id; ]]]"
+                      confirmation:
+                        text: Run this program now?
+                    hold_action:
+                      action: toggle
+            sort:
+              method: friendly_name
+
+          # ── Zones (all in one vertical-stack → forces single column) ──
+          - type: custom:mushroom-title-card
+            title: Zones
+            subtitle: "Tap: add to queue  ·  Hold: clear & run"
+
+          # Duration quick-pick
+          - type: horizontal-stack
+            cards:
+              - type: custom:button-card
+                entity: input_number.opensprinkler_manual_duration
+                name: 1 min
+                show_icon: false
+                styles:
+                  card:
+                    - background: "[[[ return parseFloat(entity.state) === 1 ? 'var(--primary-color)' : 'var(--card-background-color)'; ]]]"
+                    - color: "[[[ return parseFloat(entity.state) === 1 ? '#fff' : 'var(--secondary-text-color)'; ]]]"
+                    - font-weight: "700"
+                    - font-size: 0.85rem
+                    - padding: 8px 2px
+                    - border: 1px solid var(--divider-color)
+                    - border-radius: 6px
+                tap_action:
+                  action: call-service
+                  service: input_number.set_value
+                  service_data:
+                    value: 1
+                  target:
+                    entity_id: input_number.opensprinkler_manual_duration
+
+              - type: custom:button-card
+                entity: input_number.opensprinkler_manual_duration
+                name: 5 min
+                show_icon: false
+                styles:
+                  card:
+                    - background: "[[[ return parseFloat(entity.state) === 5 ? 'var(--primary-color)' : 'var(--card-background-color)'; ]]]"
+                    - color: "[[[ return parseFloat(entity.state) === 5 ? '#fff' : 'var(--secondary-text-color)'; ]]]"
+                    - font-weight: "700"
+                    - font-size: 0.85rem
+                    - padding: 8px 2px
+                    - border: 1px solid var(--divider-color)
+                    - border-radius: 6px
+                tap_action:
+                  action: call-service
+                  service: input_number.set_value
+                  service_data:
+                    value: 5
+                  target:
+                    entity_id: input_number.opensprinkler_manual_duration
+
+              - type: custom:button-card
+                entity: input_number.opensprinkler_manual_duration
+                name: 10 min
+                show_icon: false
+                styles:
+                  card:
+                    - background: "[[[ return parseFloat(entity.state) === 10 ? 'var(--primary-color)' : 'var(--card-background-color)'; ]]]"
+                    - color: "[[[ return parseFloat(entity.state) === 10 ? '#fff' : 'var(--secondary-text-color)'; ]]]"
+                    - font-weight: "700"
+                    - font-size: 0.85rem
+                    - padding: 8px 2px
+                    - border: 1px solid var(--divider-color)
+                    - border-radius: 6px
+                tap_action:
+                  action: call-service
+                  service: input_number.set_value
+                  service_data:
+                    value: 10
+                  target:
+                    entity_id: input_number.opensprinkler_manual_duration
+
+              - type: custom:button-card
+                entity: input_number.opensprinkler_manual_duration
+                name: 20 min
+                show_icon: false
+                styles:
+                  card:
+                    - background: "[[[ return parseFloat(entity.state) === 20 ? 'var(--primary-color)' : 'var(--card-background-color)'; ]]]"
+                    - color: "[[[ return parseFloat(entity.state) === 20 ? '#fff' : 'var(--secondary-text-color)'; ]]]"
+                    - font-weight: "700"
+                    - font-size: 0.85rem
+                    - padding: 8px 2px
+                    - border: 1px solid var(--divider-color)
+                    - border-radius: 6px
+                tap_action:
+                  action: call-service
+                  service: input_number.set_value
+                  service_data:
+                    value: 20
+                  target:
+                    entity_id: input_number.opensprinkler_manual_duration
+
+          # Custom duration slider
+          - type: entities
+            entities:
+              - entity: input_number.opensprinkler_manual_duration
+                name: Custom duration
+            show_header_toggle: false
+
+          # Zone 3-column grid. Only ENABLED stations are rendered (state: on);
+          # disabled ones (e.g. unused S15+) simply don't show, and reappear when
+          # re-enabled in the OpenSprinkler UI.
+          - type: custom:auto-entities
+            card:
+              type: grid
+              columns: 3
+              square: false
+            card_param: cards
+            filter:
+              include:
+                - integration: opensprinkler
+                  entity_id: "switch.*_station_enabled"
+                  state: "on"
+                  options:
+                    type: custom:button-card
+                    entity: this.entity_id
+                    # One state derivation (running | queued | off | idle) reused
+                    # by the icon, label, and colours below.
+                    variables:
+                      st: |
+                        [[[
+                          var m = entity.entity_id.match(/_s(\d+)_station_enabled/i);
+                          var sid = m ? m[1] : '';
+                          var run = sid ? states['binary_sensor.opensprinkler_s' + sid + '_station_running'] : null;
+                          if (run && run.state === 'on') return 'running';
+                          var stt = sid ? states['sensor.opensprinkler_s' + sid + '_station_status'] : null;
+                          if (stt && ['idle', 'unknown', 'unavailable'].indexOf(stt.state) === -1) return 'queued';
+                          return entity.state === 'off' ? 'off' : 'idle';
+                        ]]]
+                    show_icon: true
+                    icon: "[[[ return variables.st === 'off' ? 'mdi:sprinkler-variant-outline' : 'mdi:sprinkler-variant'; ]]]"
+                    name: |
+                      [[[
+                        var fn = entity.attributes.friendly_name || '';
+                        var clean = fn.replace(/^opensprinkler\s+/i, '').replace(/\s+station\s+enabled$/i, '').trim();
+                        return clean || entity.entity_id;
+                      ]]]
+                    label: |
+                      [[[
+                        var m = entity.entity_id.match(/_s(\d+)_station_enabled/i);
+                        var num = m ? 'S' + m[1] : '';
+                        if (variables.st === 'running') return 'Running';
+                        if (variables.st === 'queued') return 'Queued';
+                        return variables.st === 'off' ? num + ' · Off' : num;
+                      ]]]
+                    show_label: true
+                    # Tap feedback: haptic buzz (phone) + subtle press. The
+                    # "X added to queue" toast is fired by the custom status card
+                    # (www/opensprinkler-dashboard.js) when the station actually queues.
+                    haptic: success
+                    extra_styles: |
+                      ha-card {
+                        transition: transform 0.12s ease, opacity 0.12s ease;
+                      }
+                      ha-card:active {
+                        transform: scale(0.88);
+                        opacity: 0.65;
+                      }
+                      /* pointer-events on ha-card alone leaves the inner icon/
+                         label clickable; force every descendant to inherit it so
+                         non-idle tiles are fully non-interactive. */
+                      ha-card * { pointer-events: inherit !important; }
+                    styles:
+                      card:
+                        - text-align: center
+                        - padding: 12px 4px 8px
+                        # Only idle+enabled zones can be added. Others (running /
+                        # queued) are dimmed and fully non-interactive (tap + hold).
+                        - opacity: "[[[ return variables.st === 'idle' ? '1' : '0.5'; ]]]"
+                        - pointer-events: "[[[ return variables.st === 'idle' ? 'auto' : 'none'; ]]]"
+                      icon:
+                        # green = running · orange = queued · grey = off · blue = idle
+                        - color: |
+                            [[[
+                              var s = variables.st;
+                              if (s === 'running') return 'var(--success-color, #43a047)';
+                              if (s === 'queued') return 'var(--warning-color, #f9a825)';
+                              if (s === 'off') return 'var(--disabled-text-color)';
+                              return 'var(--primary-color)';
+                            ]]]
+                        - width: 26px
+                        - height: 26px
+                      name:
+                        - font-size: 0.75rem
+                        - font-weight: "600"
+                        - white-space: nowrap
+                        - overflow: hidden
+                        - text-overflow: ellipsis
+                        - max-width: 100%
+                      label:
+                        - font-size: 0.62rem
+                        - color: |
+                            [[[
+                              var s = variables.st;
+                              if (s === 'running') return 'var(--success-color, #43a047)';
+                              if (s === 'queued') return 'var(--warning-color, #f9a825)';
+                              return 'var(--secondary-text-color)';
+                            ]]]
+                        - margin-top: 1px
+                    tap_action:
+                      action: call-service
+                      service: script.opensprinkler_run_station
+                      service_data:
+                        station_entity: "[[[ return entity.entity_id; ]]]"
+                    hold_action:
+                      action: call-service
+                      service: script.opensprinkler_clear_and_run_station
+                      service_data:
+                        station_entity: "[[[ return entity.entity_id; ]]]"
+                      confirmation:
+                        text: |
+                          [[[
+                            var fn = entity.attributes.friendly_name || '';
+                            var name = fn.replace(/^opensprinkler\s+/i, '').replace(/\s+station\s+enabled$/i, '').trim() || entity.entity_id;
+                            var durEnt = states['input_number.opensprinkler_manual_duration'];
+                            var dur = Math.round(parseFloat((durEnt && durEnt.state) ? durEnt.state : 10));
+                            return 'Stop everything and run ' + name + ' for ' + dur + ' min?';
+                          ]]]
+            sort:
+              method: attribute
+              attribute: index
+              numeric: true
+
+
+  # ============================================================
+  # LOGS
+  # ============================================================
+
+  # ============================================================
+  # LOGS — dynamic via auto-entities (adapts to your station count)
+  # ============================================================
+  - title: Logs
+    path: logs
+    icon: mdi:history
+    cards:
+
+      - type: custom:auto-entities
+        card:
+          type: history-graph
+          title: Zone Activity — Last 7 Days
+          hours_to_show: 168
+        filter:
+          include:
+            - integration: opensprinkler
+              entity_id: "binary_sensor.*_station_running"
+        sort:
+          method: attribute
+          attribute: index
+          numeric: true
+
+      - type: custom:auto-entities
+        card:
+          type: logbook
+          title: Run Log
+          hours_to_show: 168
+        filter:
+          include:
+            - integration: opensprinkler
+              entity_id: "binary_sensor.*_station_running"
+        sort:
+          method: attribute
+          attribute: index
+          numeric: true
