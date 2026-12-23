@@ -9,6 +9,7 @@
  *   custom:osd-running-card  — live running-station countdown + bar
  *   custom:osd-queue-card    — upcoming queued stations, aligned table
  *   custom:osd-next-card     — computed next scheduled program runs
+ *   custom:osd-programs-card — view and edit every watering program
  *   custom:osd-toast-watcher — invisible; toasts "X added to queue"
  *
  * Install:
@@ -1054,6 +1055,336 @@ class OpenSprinklerNextCard extends HTMLElement {
   }
 }
 
+/* ── Programs: view and edit every watering program ──────────────────────── */
+const OS_DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+
+// Entity-id suffix → role, per domain. First match wins, so the bare "_type"
+// comes after the longer "..._type" suffixes. Repeat / additional start-time
+// entities are deliberately not mapped (not shown).
+const OS_PROGRAM_ROLES = {
+  switch: [
+    ["_program_enabled", "enabled"],
+    ["_program_use_weather", "weather"],
+    ["_enable_date_range", "rangeOn"],
+  ].concat(OS_DAYS.map((d) => ["_" + d + "_enabled", d])),
+  select: [
+    ["_additional_start_time_type", null],
+    ["_start_time_offset_type", "startBase"],
+    ["_time_offset_type", null],
+    ["_restrictions", "restrictions"],
+    ["_type", "type"],
+  ],
+  number: [
+    ["_interval_days", "interval"],
+    ["_starting_in_days", "startingIn"],
+    ["_day_of_month", "dayOfMonth"],
+    ["_start_time_offset", "offset"],
+  ],
+  time: [["_start_time", "start"]],
+  date: [
+    ["_single_run_start_date", "singleDate"],
+    ["_date_range_from_date", "rangeFrom"],
+    ["_date_range_to_date", "rangeTo"],
+  ],
+  text: [["_program_name", "name"]],
+};
+
+// All programs, in controller order: { index, name, ids: {role: entity_id},
+// zones: [{ id, name }] }. Found by the integration's attributes, so entity-id
+// prefixes don't matter. Zones disabled on the controller are left out unless
+// the program still waters them.
+function osPrograms(st) {
+  const progs = {};
+  const durations = [];
+  Object.keys(st).forEach((id) => {
+    const a = st[id].attributes || {};
+    if (a.opensprinkler_type !== "program" || typeof a.index !== "number") return;
+    const p = (progs[a.index] = progs[a.index] || { index: a.index, name: "", ids: {}, zones: [] });
+    if (a.name) p.name = String(a.name).trim();
+    const dom = id.slice(0, id.indexOf("."));
+    const bare = id.replace(/_\d+$/, "");
+    if (dom === "number" && bare.endsWith("_station_duration")) {
+      durations.push([p, id]);
+      return;
+    }
+    const role = (OS_PROGRAM_ROLES[dom] || []).find((r) => bare.endsWith(r[0]));
+    if (role && role[1]) p.ids[role[1]] = id;
+  });
+
+  const smap = osMap(st).station;
+  const stations = Object.keys(smap)
+    .map(Number)
+    .sort((x, y) => x - y)
+    .filter((i) => smap[i].enabled)
+    .map((i) => ({
+      name: String(smap[i].enabled.attributes.name || "").trim().toLowerCase(),
+      on: smap[i].enabled.state === "on",
+    }));
+
+  durations.forEach(([p, id]) => {
+    const fn = String(st[id].attributes.friendly_name || id).replace(/\s+station\s+duration$/i, "");
+    // "<device> <program> <zone>": take the "<device> <program>" part from the
+    // program's enable switch, whose name has the same start.
+    const en = p.ids.enabled && st[p.ids.enabled].attributes.friendly_name;
+    const pre = en ? String(en).replace(/\s+program\s+enabled$/i, "") + " " : "";
+    const name = (pre && fn.indexOf(pre) === 0 ? fn.slice(pre.length) : fn).trim();
+    const pos = stations.findIndex((s) => s.name === name.toLowerCase());
+    if (pos >= 0 && !stations[pos].on && !(parseFloat(st[id].state) > 0)) return;
+    p.zones.push({ id: id, name: name, pos: pos < 0 ? stations.length : pos });
+  });
+
+  return Object.keys(progs)
+    .map((k) => progs[k])
+    .filter((p) => p.ids.enabled)
+    .sort((x, y) => x.index - y.index)
+    .map((p) => {
+      p.zones.sort((x, y) => x.pos - y.pos);
+      return p;
+    });
+}
+
+// One line describing the schedule, e.g.
+// "Every 3 days, next in 2 days · 30 min before sunrise (5:12 AM) · 45 min total".
+function osProgramSummary(st, p) {
+  const val = (role) => (p.ids[role] && st[p.ids[role]] ? st[p.ids[role]].state : "");
+  const num = (role) => parseInt(val(role), 10) || 0;
+  const parts = [];
+  if (val("enabled") !== "on") parts.push("Disabled");
+
+  const type = val("type");
+  if (type === "Weekly") {
+    // For weekly programs starting_in_days holds the weekday bitmask (bit 0 = Mon).
+    const mask = num("startingIn");
+    const days = OS_DAYS.filter((d, i) => mask & (1 << i)).map((d) => d[0].toUpperCase() + d.slice(1, 3));
+    parts.push(days.join(", ") || "No days selected");
+  } else if (type === "Interval") {
+    const s = num("startingIn");
+    const n = num("interval");
+    parts.push(
+      (n === 1 ? "Every day" : "Every " + n + " days") +
+        ", next " + (s === 0 ? "today" : s === 1 ? "tomorrow" : "in " + s + " days")
+    );
+  } else if (type === "Monthly") {
+    parts.push(num("dayOfMonth") ? "Monthly, day " + num("dayOfMonth") : "Monthly, last day");
+  } else if (type === "Single-run") {
+    parts.push("Once, on " + val("singleDate"));
+  } else {
+    parts.push("Schedule unavailable");
+  }
+
+  const t = val("start").split(":");
+  if (t.length > 1) {
+    const clock = osFmtTime(new Date(2000, 0, 1, parseInt(t[0], 10), parseInt(t[1], 10)).getTime());
+    const base = val("startBase");
+    if (base === "Sunrise" || base === "Sunset") {
+      const o = num("offset");
+      const rel = o ? Math.abs(o) + " min " + (o < 0 ? "before " : "after ") : "at ";
+      parts.push(rel + base.toLowerCase() + " (" + clock + ")");
+    } else {
+      parts.push(clock);
+    }
+  }
+  const total = p.zones.reduce((sum, z) => sum + (parseFloat(st[z.id].state) || 0), 0);
+  parts.push(Math.round(total) + " min total");
+  return parts.join("  ·  ");
+}
+
+// Rows for Home Assistant's own entities card, limited to the settings that
+// apply to the current schedule type.
+function osProgramRows(st, p) {
+  const val = (role) => (p.ids[role] && st[p.ids[role]] ? st[p.ids[role]].state : "");
+  const rows = (list) =>
+    list.filter((r) => p.ids[r[0]] && st[p.ids[r[0]]]).map((r) => ({ entity: p.ids[r[0]], name: r[1] }));
+  const zone = (z) => ({ entity: z.id, name: z.name });
+  const type = val("type");
+  const base = val("startBase");
+
+  const schedule = [["enabled", "Program enabled"], ["type", "Schedule type"]];
+  if (type === "Interval") {
+    schedule.push(["interval", "Repeat every (days)"], ["startingIn", "Next run in (days, 0 = today)"]);
+  } else if (type === "Monthly") {
+    schedule.push(["dayOfMonth", "Day of month (0 = last day)"]);
+  } else if (type === "Single-run") {
+    schedule.push(["singleDate", "Run date"]);
+  }
+  schedule.push(["startBase", "Start time based on"]);
+  // Setting the time entity rewrites the start as a fixed clock time, so for
+  // sunrise/sunset programs offer the offset instead.
+  if (base === "Sunrise" || base === "Sunset") schedule.push(["offset", "Offset (min, negative = before)"]);
+  else schedule.push(["start", "Start time"]);
+
+  const more = [
+    ["weather", "Adjust for weather"],
+    ["restrictions", "Odd/even day limit"],
+    ["rangeOn", "Limit to date range"],
+  ];
+  if (val("rangeOn") === "on") more.push(["rangeFrom", "From"], ["rangeTo", "To"]);
+  more.push(["name", "Program name"]);
+
+  return {
+    schedule: rows(schedule),
+    weekly: type === "Weekly",
+    active: p.zones.filter((z) => parseFloat(st[z.id].state) > 0).map(zone),
+    zones: p.zones.map(zone),
+    more: rows(more),
+  };
+}
+
+class OpenSprinklerProgramsCard extends HTMLElement {
+  setConfig(config) {
+    this._config = config || {};
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (this._helpers) {
+      this._safeUpdate();
+    } else if (!this._loading) {
+      // HA's own card factory: gives native, editable entity rows.
+      this._loading = Promise.resolve()
+        .then(() => window.loadCardHelpers())
+        .then((h) => {
+          this._helpers = h;
+          this._safeUpdate();
+        })
+        .catch((err) => osErrorCard(this, "programs-card", err));
+    }
+  }
+
+  _safeUpdate() {
+    try {
+      this._update();
+    } catch (err) {
+      console.error("osd-programs-card error:", err);
+      osErrorCard(this, "programs-card", err);
+      this._wrap = null;
+    }
+  }
+
+  _update() {
+    const st = this._hass.states;
+    const programs = osPrograms(st);
+    if (!this._wrap) {
+      this.innerHTML = `
+        <style>
+          .osp-wrap { display: grid; gap: 16px; padding: 8px; align-items: start;
+                      grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+          .osp-prog { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+          .osp-title { font-weight: 700; font-size: 1.2rem; color: var(--primary-text-color); }
+          .osp-sub, .osp-note { font-size: .85rem; color: var(--secondary-text-color); }
+          .osp-days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+          .osp-day { padding: 12px 0; border: 1px solid var(--divider-color); border-radius: 8px;
+                     font: inherit; font-size: .8rem; font-weight: 700; cursor: pointer;
+                     background: var(--card-background-color); color: var(--primary-text-color); }
+          .osp-day.on { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+          .osp-prog summary { cursor: pointer; padding: 6px 4px; color: var(--secondary-text-color); }
+        </style>
+        <div class="osp-wrap"></div>`;
+      this._wrap = this.querySelector(".osp-wrap");
+      this._blocks = {};
+    }
+
+    const seen = {};
+    programs.forEach((p) => {
+      seen[p.index] = true;
+      let b = this._blocks[p.index];
+      if (!b) {
+        const root = document.createElement("div");
+        root.className = "osp-prog";
+        b = this._blocks[p.index] = { root: root, open: {}, cards: [], days: [] };
+      }
+      const rows = osProgramRows(st, p);
+      // Rebuild only when the set of rows changes, so a value update doesn't
+      // discard what the user is typing.
+      const sig = JSON.stringify([rows, OS_DAYS.map((d) => p.ids[d] || "")]);
+      if (sig !== b.sig) {
+        this._build(b, p, rows);
+        b.sig = sig;
+      }
+      b.title.textContent = p.name || "Program " + (p.index + 1);
+      b.sub.textContent = osProgramSummary(st, p);
+      b.days.forEach((d) => {
+        const on = !!st[d.id] && st[d.id].state === "on";
+        d.el.classList.toggle("on", on);
+        d.el.setAttribute("aria-pressed", String(on));
+      });
+      b.cards.forEach((c) => {
+        c.hass = this._hass;
+      });
+    });
+    Object.keys(this._blocks).forEach((k) => {
+      if (seen[k]) return;
+      this._blocks[k].root.remove();
+      delete this._blocks[k];
+    });
+    programs.forEach((p, i) => {
+      const root = this._blocks[p.index].root;
+      if (this._wrap.children[i] !== root) this._wrap.insertBefore(root, this._wrap.children[i] || null);
+    });
+  }
+
+  _build(b, p, rows) {
+    const div = (cls, text) => {
+      const el = document.createElement("div");
+      el.className = cls;
+      if (text) el.textContent = text;
+      return el;
+    };
+    b.cards = [];
+    b.days = [];
+    const card = (entities, title) => {
+      const cfg = { type: "entities", show_header_toggle: false, entities: entities };
+      if (title) cfg.title = title;
+      const el = this._helpers.createCardElement(cfg);
+      b.cards.push(el);
+      return el;
+    };
+    const fold = (key, label, entities) => {
+      const d = document.createElement("details");
+      d.open = !!b.open[key];
+      d.addEventListener("toggle", () => {
+        b.open[key] = d.open;
+      });
+      const s = document.createElement("summary");
+      s.textContent = label;
+      d.append(s, card(entities));
+      return d;
+    };
+
+    b.title = div("osp-title");
+    b.sub = div("osp-sub");
+    const parts = [b.title, b.sub, card(rows.schedule)];
+    if (rows.weekly) {
+      const days = OS_DAYS.filter((d) => p.ids[d]);
+      if (days.length) {
+        const grid = div("osp-days");
+        days.forEach((d) => {
+          const el = document.createElement("button");
+          el.type = "button";
+          el.className = "osp-day";
+          el.textContent = d[0].toUpperCase() + d.slice(1, 3);
+          el.addEventListener("click", () =>
+            this._hass.callService("switch", "toggle", { entity_id: p.ids[d] })
+          );
+          grid.appendChild(el);
+          b.days.push({ id: p.ids[d], el: el });
+        });
+        parts.push(grid);
+      } else {
+        parts.push(div("osp-note", "To change the days, enable this program's weekday entities (see README)."));
+      }
+    }
+    if (rows.active.length) parts.push(card(rows.active, "Minutes per zone"));
+    if (rows.zones.length) parts.push(fold("zones", "All zones (set to 0 to remove)", rows.zones));
+    if (rows.more.length) parts.push(fold("more", "More settings", rows.more));
+    b.root.replaceChildren(...parts);
+  }
+
+  getCardSize() {
+    return 12;
+  }
+}
+
 /* ── Toast watcher: invisible, toasts on queue additions ─────────────────── */
 // Place one on every tab that can add stations. Only the active tab's card
 // receives hass updates, so this ensures the toast fires on the tab you're on
@@ -1083,6 +1414,7 @@ customElements.define("osd-status-card", OpenSprinklerStatusCard);
 customElements.define("osd-running-card", OpenSprinklerRunningCard);
 customElements.define("osd-queue-card", OpenSprinklerQueueCard);
 customElements.define("osd-next-card", OpenSprinklerNextCard);
+customElements.define("osd-programs-card", OpenSprinklerProgramsCard);
 customElements.define("osd-toast-watcher", OpenSprinklerToastWatcher);
 
 window.customCards = window.customCards || [];
@@ -1106,6 +1438,11 @@ window.customCards.push(
     type: "osd-next-card",
     name: "OpenSprinkler Next Scheduled",
     description: "Computed next run per enabled program",
+  },
+  {
+    type: "osd-programs-card",
+    name: "OpenSprinkler Programs",
+    description: "View and edit every watering program",
   }
 );
 

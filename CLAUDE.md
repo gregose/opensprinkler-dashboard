@@ -8,8 +8,8 @@ A real-time, YAML-mode Home Assistant Lovelace dashboard for an OpenSprinkler sy
 
 ## Architecture
 
-- **`dashboards/opensprinkler.yaml`** — three tabs (Now / Manual / Logs). Uses Mushroom, button-card, auto-entities, and the custom cards below.
-- **`www/opensprinkler-dashboard.js`** — five custom elements: `osd-status-card`, `-running-card`, `-queue-card`, `-next-card`, and the invisible `-toast-watcher`. Rendering is deliberately **client-side**: the integration polls ~5s, and neither timer-bar-card (can't template names; shows a raw "On" at completion) nor button-card (no per-second client ticker) could do a smooth countdown with clean names. The running card ticks via `setInterval`.
+- **`dashboards/opensprinkler.yaml`** — four tabs (Now / Manual / Programs / Logs). Uses Mushroom, button-card, auto-entities, and the custom cards below.
+- **`www/opensprinkler-dashboard.js`** — six custom elements: `osd-status-card`, `-running-card`, `-queue-card`, `-next-card`, `-programs-card` (native entity rows via `loadCardHelpers()`), and the invisible `-toast-watcher`. Rendering is deliberately **client-side**: the integration polls ~5s, and neither timer-bar-card (can't template names; shows a raw "On" at completion) nor button-card (no per-second client ticker) could do a smooth countdown with clean names. The running card ticks via `setInterval`.
 - **`packages/opensprinkler_scripts.yaml`** — `run_station` / `clear_and_run_station`. They pass `queue_option: append` so a manual run queues even while a program is running.
 - **Helper** — `input_number.opensprinkler_manual_duration` (the manual-run duration).
 
