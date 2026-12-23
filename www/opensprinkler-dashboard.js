@@ -9,6 +9,7 @@
  *   custom:osd-running-card  — live running-station countdown + bar
  *   custom:osd-queue-card    — upcoming queued stations, aligned table
  *   custom:osd-next-card     — computed next scheduled program runs
+ *   custom:osd-programs-card — view and edit every watering program
  *   custom:osd-toast-watcher — invisible; toasts "X added to queue"
  *
  * Install:
@@ -25,6 +26,9 @@
  *   binary_sensor.<program>_program_running          (attr: name)
  *   sensor.opensprinkler_last_run                    (attrs: last_run_station,
  *                                                     last_run_program, last_run_duration)
+ *
+ * Local change: osd-next-card shows each run's total duration (sum of the
+ * program's zone durations) as a fourth column.
  */
 
 // Highest station number to scan. Missing stations are skipped, so leaving this
@@ -32,6 +36,46 @@
 // Raise it only if you run more than 24 stations.
 const OS_STATIONS = 24;
 const OS_IDLE_STATES = ["idle", "unknown", "unavailable"];
+
+// Entity IDs differ per install (re-adding the integration gives "_2" suffixes
+// or a device-name prefix), so resolve entities by the integration's own
+// attributes instead of by name: stations carry opensprinkler_type "station" +
+// a 0-based index; the controller switch carries opensprinkler_type
+// "controller", and its id prefix/suffix locates paused / last_run /
+// pause_end_time. Cached per hass.states object (replaced on every update).
+let _osMapFor = null;
+let _osMap = null;
+function osMap(st) {
+  if (st === _osMapFor && _osMap) return _osMap;
+  const m = { station: {}, paused: null, lastRun: null, pauseEnd: null };
+  let ctrl = null;
+  Object.keys(st).forEach((id) => {
+    const a = st[id].attributes || {};
+    if (a.opensprinkler_type === "station" && typeof a.index === "number") {
+      const dom = id.slice(0, id.indexOf("."));
+      const key = dom === "sensor" ? "status" : dom === "binary_sensor" ? "running" : dom === "switch" ? "enabled" : null;
+      if (key) (m.station[a.index] = m.station[a.index] || {})[key] = st[id];
+    } else if (a.opensprinkler_type === "controller" && id.indexOf("switch.") === 0) {
+      ctrl = id;
+    }
+  });
+  const mm = ctrl ? ctrl.match(/^switch\.(.+)_enabled(_\d+)?$/) : null;
+  const pre = mm ? mm[1] : "opensprinkler";
+  const suf = mm && mm[2] ? mm[2] : "";
+  const pick = (dom, name) => st[dom + "." + pre + "_" + name + suf] || st[dom + "." + pre + "_" + name] || st[dom + ".opensprinkler_" + name] || null;
+  m.paused = pick("binary_sensor", "paused");
+  m.lastRun = pick("sensor", "last_run");
+  m.pauseEnd = pick("sensor", "pause_end_time");
+  _osMapFor = st;
+  _osMap = m;
+  return m;
+}
+
+// Station entity by 1-based two-digit sid ("01") and kind: status | running | enabled.
+function osSt(st, sid, kind) {
+  const e = osMap(st).station[parseInt(sid, 10) - 1];
+  return (e && e[kind]) || null;
+}
 
 function osPad(i) {
   return i < 10 ? "0" + i : "" + i;
@@ -43,7 +87,8 @@ function osTwo(n) {
 }
 
 function osZoneName(hass, sid) {
-  const sw = hass.states["switch.opensprinkler_s" + sid + "_station_enabled"];
+  const sw = osSt(hass.states, sid, "enabled");
+  if (sw && sw.attributes && sw.attributes.name) return String(sw.attributes.name).trim() || "S" + sid;
   const fn = sw && sw.attributes ? sw.attributes.friendly_name : null;
   if (!fn) return "S" + sid;
   return (
@@ -89,7 +134,7 @@ function osFmtFutureDay(dt, now) {
 // Returns e.g. "resumes in 58m (11:17 PM)" or "" if not available. Lowercase so
 // it reads naturally after a "·" separator in the status secondary.
 function osPauseResumeText(hass) {
-  const pe = hass.states["sensor.opensprinkler_pause_end_time"];
+  const pe = osMap(hass.states).pauseEnd;
   if (!pe || OS_IDLE_STATES.indexOf(pe.state) !== -1) return "";
   const endMs = Date.parse(pe.state);
   if (!endMs) return "";
@@ -174,7 +219,7 @@ function osDetectQueueAdds(hass, prev) {
   const cur = {};
   for (let i = 1; i <= OS_STATIONS; i++) {
     const sid = osPad(i);
-    const status = st["sensor.opensprinkler_s" + sid + "_station_status"];
+    const status = osSt(st, sid, "status");
     if (status && OS_IDLE_STATES.indexOf(status.state) === -1) cur[sid] = true;
   }
   if (!prev) return cur; // seed silently
@@ -206,7 +251,7 @@ function osDetectQueueAdds(hass, prev) {
 // Replicates the firmware's check_day_match to compute a program's next run.
 // Reads the schedule straight from the integration's entities:
 //   select._type (Weekly/Interval), number._starting_in_days (days0 = weekday
-//   bitmask bit0=Mon..bit6=Sun for weekly / remainder for interval),
+//   bitmask bit0=Mon..bit6=Sun for weekly / days until the next run for interval),
 //   number._interval_days (days1), select._restrictions (odd/even),
 //   time._start_time (resolved start-of-day; exact for Midnight, ~1min/day
 //   approximation for Sunrise/Sunset offsets). Validated against Program Preview.
@@ -231,12 +276,8 @@ function osProgramNextRuns(hass, p, now, count) {
     const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + off);
     let match = false;
     if (type === "Interval") {
-      if (days1 > 0) {
-        const epochDay = Math.floor(
-          Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000
-        );
-        match = epochDay % days1 === days0;
-      }
+      // days0 is relative to today (0 = runs today), not an absolute remainder.
+      match = days1 > 0 && off >= days0 && (off - days0) % days1 === 0;
     } else {
       const osWd = (d.getDay() + 6) % 7; // JS Sun=0..Sat=6 → OS Mon=0..Sun=6
       match = (days0 & (1 << osWd)) !== 0;
@@ -256,6 +297,47 @@ function osProgramNextRuns(hass, p, now, count) {
   return out;
 }
 
+// Total run length of a program in minutes: the sum of its zone durations.
+// A program's duration entities are matched by entity_id prefix (older
+// entities, e.g. number.trees_*_station_duration) or by friendly name starting
+// with the program name (newer entities, e.g. "Barn sprinkler controller West
+// Garden North Lawn Station Duration"). Seconds/hours units are converted;
+// unitless values are treated as minutes, matching the dashboard's tiles.
+// Base durations only — the firmware's weather adjustment isn't applied.
+function osProgramDurationMin(hass, p, name) {
+  const st = hass.states;
+  const pname = name ? name.toLowerCase() + " " : null;
+  let total = 0;
+  Object.keys(st).forEach((id) => {
+    if (id.indexOf("number.") !== 0 || !/_station_duration(_\d+)?$/.test(id)) return;
+    const a = st[id].attributes || {};
+    const byId = id.indexOf("number." + p + "_") === 0;
+    let byName = false;
+    if (!byId && pname) {
+      const fn = (a.friendly_name || "")
+        .toLowerCase()
+        .replace(/^(opensprinkler|barn sprinkler controller)\s+/, "");
+      byName = fn.indexOf(pname) === 0;
+    }
+    if (!byId && !byName) return;
+    let v = parseFloat(st[id].state) || 0;
+    if (a.unit_of_measurement === "s") v = v / 60;
+    else if (a.unit_of_measurement === "h") v = v * 60;
+    if (v > 0) total += v;
+  });
+  return total;
+}
+
+// "~45m", "~1h 20m", "<1m"; "" when no zones have a duration.
+function osFmtDur(mins) {
+  if (!(mins > 0)) return "";
+  if (mins < 1) return "<1m";
+  const r = Math.round(mins);
+  const h = Math.floor(r / 60);
+  const m = r % 60;
+  return "~" + (h > 0 ? h + "h" + (m > 0 ? " " + m + "m" : "") : m + "m");
+}
+
 // Scan all stations once; returns activity summary used by several cards.
 function osScan(hass) {
   const st = hass.states;
@@ -272,8 +354,8 @@ function osScan(hass) {
   let earliestStart = null;
   for (let i = 1; i <= OS_STATIONS; i++) {
     const sid = osPad(i);
-    const status = st["sensor.opensprinkler_s" + sid + "_station_status"];
-    const bs = st["binary_sensor.opensprinkler_s" + sid + "_station_running"];
+    const status = osSt(st, sid, "status");
+    const bs = osSt(st, sid, "running");
     if (status && OS_IDLE_STATES.indexOf(status.state) === -1) {
       anyActive = true;
       count++;
@@ -340,7 +422,7 @@ class OpenSprinklerStatusCard extends HTMLElement {
     const st = this._hass.states;
     const scan = osScan(this._hass);
 
-    const paused = st["binary_sensor.opensprinkler_paused"];
+    const paused = osMap(st).paused;
     const isPaused = paused && paused.state === "on";
 
     let icon, color, primary, secondary;
@@ -375,7 +457,7 @@ class OpenSprinklerStatusCard extends HTMLElement {
           (scan.earliestStart ? "  ·  started " + osFmtTime(scan.earliestStart) : "");
       }
     } else {
-      const lr = st["sensor.opensprinkler_last_run"];
+      const lr = osMap(st).lastRun;
       const la = lr && lr.attributes ? lr.attributes : {};
       const stn = (parseInt(la.last_run_station, 10) || 0) + 1;
       const stname = osZoneName(this._hass, osPad(stn));
@@ -481,7 +563,7 @@ class OpenSprinklerRunningCard extends HTMLElement {
     // Drop cached run totals for stations that have gone idle (run finished).
     // A station stays non-idle across a pause, so its total survives resume.
     for (const sid in this._origTotals) {
-      const status = st["sensor.opensprinkler_s" + sid + "_station_status"];
+      const status = osSt(st, sid, "status");
       if (!status || OS_IDLE_STATES.indexOf(status.state) !== -1) delete this._origTotals[sid];
     }
 
@@ -492,7 +574,7 @@ class OpenSprinklerRunningCard extends HTMLElement {
       return;
     }
 
-    const paused = st["binary_sensor.opensprinkler_paused"];
+    const paused = osMap(st).paused;
     if (paused && paused.state === "on") return this._renderPaused();
     if (!scan.running) return this._renderMsg("Starting next zone…");
     return this._renderRunning(scan.running);
@@ -575,7 +657,7 @@ class OpenSprinklerRunningCard extends HTMLElement {
     let best = Infinity;
     for (let i = 1; i <= OS_STATIONS; i++) {
       const sid = osPad(i);
-      const status = st["sensor.opensprinkler_s" + sid + "_station_status"];
+      const status = osSt(st, sid, "status");
       if (!status || !status.attributes) continue;
       const s = status.attributes.start_time ? Date.parse(status.attributes.start_time) : 0;
       const e = status.attributes.end_time ? Date.parse(status.attributes.end_time) : 0;
@@ -639,7 +721,7 @@ class OpenSprinklerQueueCard extends HTMLElement {
     const rows = [];
     for (let i = 1; i <= OS_STATIONS; i++) {
       const sid = osPad(i);
-      const status = st["sensor.opensprinkler_s" + sid + "_station_status"];
+      const status = osSt(st, sid, "status");
       if (!status) continue;
       const a = status.attributes || {};
       const startMs = a.start_time ? Date.parse(a.start_time) : 0;
@@ -658,7 +740,7 @@ class OpenSprinklerQueueCard extends HTMLElement {
     // While paused, the earliest upcoming station is the frozen one already
     // shown in the running tile as "Paused" — drop it here so it isn't listed
     // twice. (Unpaused, the active station has a past start and isn't here.)
-    const paused = st["binary_sensor.opensprinkler_paused"];
+    const paused = osMap(st).paused;
     if (paused && paused.state === "on" && rows.length) rows.shift();
 
     this.style.display = rows.length ? "" : "none";
@@ -707,6 +789,32 @@ class OpenSprinklerQueueCard extends HTMLElement {
 }
 
 /* ── Next scheduled: computed next run per enabled program ───────────────── */
+// "Today" / "Yesterday" / "Sat" (within a week) / "12/14" for a past date.
+function osFmtPastDay(dt, now) {
+  const a = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const b = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate());
+  const diff = Math.round((a - b) / 86400000);
+  if (diff <= 0) return "Today";
+  if (diff === 1) return "Yesterday";
+  if (diff < 7) return OS_WD[dt.getDay()];
+  return dt.getMonth() + 1 + "/" + dt.getDate();
+}
+
+// Last-run tracker written by the "OpenSprinkler Zone Last Runs" trigger
+// template sensor: attributes.runs = { "<station running entity_id>": {start, end} }.
+// It survives recorder purges; recorder history fills in before it existed.
+function osLastRunTracker(st) {
+  const t = st["sensor.opensprinkler_zone_last_runs"];
+  if (t && t.attributes && t.attributes.runs && typeof t.attributes.runs === "object") return t.attributes.runs;
+  let found = null;
+  Object.keys(st).forEach((id) => {
+    if (found || id.indexOf("sensor.") !== 0) return;
+    const r = st[id].attributes && st[id].attributes.runs;
+    if (r && typeof r === "object" && Object.keys(r).some((k) => /_station_running(_\d+)?$/.test(k))) found = r;
+  });
+  return found || {};
+}
+
 class OpenSprinklerNextCard extends HTMLElement {
   setConfig(config) {
     this._config = config || {};
@@ -724,15 +832,116 @@ class OpenSprinklerNextCard extends HTMLElement {
   connectedCallback() {
     // Recompute each minute so the day/time rolls over and passed runs advance.
     this._timer = setInterval(() => this._update(), 60000);
+    // Refresh last-run history every 15 min (also refetched when a program
+    // starts or stops, see _update).
+    this._histTimer = setInterval(() => this._fetchHistory(), 900000);
   }
   disconnectedCallback() {
     if (this._timer) clearInterval(this._timer);
+    if (this._histTimer) clearInterval(this._histTimer);
     this._timer = null;
+    this._histTimer = null;
+  }
+  // Last on-period per zone from recorder history (covers runs before the
+  // tracker sensor existed; limited by the recorder's purge_keep_days).
+  async _fetchHistory() {
+    if (!this._hass || this._histBusy || !this._runIds || !this._runIds.length) return;
+    this._histBusy = true;
+    try {
+      const days = (this._config && this._config.history_days) || 14;
+      const res = await this._hass.callWS({
+        type: "history/history_during_period",
+        start_time: new Date(Date.now() - days * 86400000).toISOString(),
+        entity_ids: this._runIds,
+        minimal_response: true,
+        no_attributes: true,
+        significant_changes_only: false,
+      });
+      const t = (x) => (x.lc !== undefined ? x.lc : x.lu) * 1000;
+      const minMs = this._minRunMs();
+      const out = {};
+      Object.keys(res || {}).forEach((eid) => {
+        const list = res[eid] || [];
+        // Newest completed on-period long enough to count as a real watering.
+        for (let i = list.length - 2; i >= 0; i--) {
+          if (list[i].s !== "on") continue;
+          const start = t(list[i]);
+          const end = t(list[i + 1]);
+          if (end - start >= minMs) {
+            out[eid] = { start: start, end: end };
+            break;
+          }
+        }
+      });
+      this._hist = out;
+      this._histAt = Date.now();
+    } catch (err) {
+      console.warn("osd-next-card: history fetch failed", err);
+    } finally {
+      this._histBusy = false;
+    }
+    this._update();
+  }
+  // Runs shorter than this (brief manual tests, a start cut off by a pause)
+  // are ignored so the list shows the last real watering. Config:
+  // min_run_minutes (default 2).
+  _minRunMs() {
+    const m = this._config && this._config.min_run_minutes;
+    return (typeof m === "number" && m >= 0 ? m : 2) * 60000;
+  }
+  // Most recent run per zone: newest of the tracker sensor and history.
+  _lastRuns() {
+    const st = this._hass.states;
+    const tracker = osLastRunTracker(st);
+    const hist = this._hist || {};
+    const minMs = this._minRunMs();
+    return (this._programs || []).map((pr) => {
+      const cands = [];
+      const tr = tracker[pr.runId];
+      if (tr && tr.start && tr.end) {
+        const c = { start: Date.parse(tr.start), end: Date.parse(tr.end) };
+        if (c.end - c.start >= minMs) cands.push(c);
+      }
+      if (hist[pr.runId]) cands.push(hist[pr.runId]);
+      let best = null;
+      cands.forEach((c) => {
+        if (c.start && !isNaN(c.start) && (!best || c.start > best.start)) best = c;
+      });
+      const rs = st[pr.runId];
+      const running = !!(rs && rs.state === "on");
+      const since = running ? Date.parse(rs.last_changed) : null;
+      return { name: pr.name, last: best, running: running, since: since };
+    });
   }
   _update() {
     if (!this._hass) return;
     const st = this._hass.states;
     const now = new Date();
+
+    // Enabled zones in station order, for the Last run list. A station's
+    // binary "running" sensor is on only while it actually waters (queued
+    // shows as "waiting" on the status sensor), so its on-periods are runs.
+    const programs = [];
+    const smap = osMap(st).station;
+    Object.keys(smap)
+      .map(Number)
+      .sort((a, b) => a - b)
+      .forEach((idx) => {
+        const e = smap[idx];
+        if (!e.running) return;
+        if (e.enabled && e.enabled.state !== "on") return;
+        const a = e.running.attributes || {};
+        const nm = String(a.name || "").trim() || "S" + osPad(idx + 1);
+        programs.push({ name: nm, runId: e.running.entity_id });
+      });
+    this._programs = programs;
+    const ids = programs.map((x) => x.runId);
+    const sig = programs.map((x) => x.runId + "=" + (st[x.runId] && st[x.runId].state)).join(",");
+    if (ids.join(",") !== (this._runIds || []).join(",") || sig !== this._runSig) {
+      this._runIds = ids;
+      this._runSig = sig;
+      this._fetchHistory();
+    }
 
     const perProgram = (this._config && this._config.runs) || 3;
     let rows = [];
@@ -740,8 +949,10 @@ class OpenSprinklerNextCard extends HTMLElement {
       if (eid.indexOf("switch.") === 0 && /_program_enabled$/.test(eid) && st[eid].state === "on") {
         const p = eid.slice("switch.".length).replace(/_program_enabled$/, "");
         const nm = (st[eid].attributes && st[eid].attributes.name) || p.replace(/_/g, " ");
+        // Same total for every run of a program, so compute it once.
+        const dur = osFmtDur(osProgramDurationMin(this._hass, p, nm));
         osProgramNextRuns(this._hass, p, now, perProgram).forEach((dt) => {
-          rows.push({ name: nm, dt: dt });
+          rows.push({ name: nm, dt: dt, dur: dur });
         });
       }
     });
@@ -749,8 +960,9 @@ class OpenSprinklerNextCard extends HTMLElement {
     // Cap the merged list so multiple programs don't produce a wall of rows.
     rows = rows.slice(0, (this._config && this._config.max_rows) || 6);
 
-    this.style.display = rows.length ? "" : "none";
-    if (!rows.length) {
+    const last = this._lastRuns();
+    this.style.display = rows.length || last.length ? "" : "none";
+    if (!rows.length && !last.length) {
       this.innerHTML = "";
       this._built = false;
       return;
@@ -770,12 +982,21 @@ class OpenSprinklerNextCard extends HTMLElement {
                            color: var(--secondary-text-color); }
           table.osn td.d { text-align: right; white-space: nowrap;
                            color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
+          table.osn td.u { text-align: right; padding-left: 14px; white-space: nowrap;
+                           color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
+          table.osn td.r { color: var(--success-color, #43a047); }
+          table.osn td.n { color: var(--disabled-text-color); white-space: nowrap; }
+          .osn-head2 { margin-top: 14px; }
+          .osn-head2 ha-icon { color: var(--secondary-text-color); }
         </style>
         <ha-card><div class="osn-wrap">
           <div class="osn-head"><ha-icon icon="mdi:calendar-clock"></ha-icon><span class="osn-title">Scheduled</span></div>
-          <table class="osn"><tbody></tbody></table>
+          <table class="osn osn-next"><tbody></tbody></table>
+          <div class="osn-head osn-head2"><ha-icon icon="mdi:history"></ha-icon><span class="osn-title">Last run</span></div>
+          <table class="osn osn-last"><tbody></tbody></table>
         </div></ha-card>`;
-      this._tbody = this.querySelector("table.osn tbody");
+      this._tbody = this.querySelector("table.osn-next tbody");
+      this._tbodyLast = this.querySelector("table.osn-last tbody");
       this._built = true;
     }
 
@@ -789,12 +1010,374 @@ class OpenSprinklerNextCard extends HTMLElement {
           { text: showName ? r.name : "", cls: "z" },
           { text: osFmtFutureDay(r.dt, now), cls: "s" },
           { text: osFmtTime(r.dt.getTime()), cls: "d" },
+          { text: r.dur, cls: "u" },
+        ];
+      })
+    );
+
+    // Last run: one row per enabled zone; duration is the actual run length.
+    const pending = !this._histAt;
+    osFillRows(
+      this._tbodyLast,
+      last.map((r) => {
+        if (r.running) {
+          return [
+            { text: r.name, cls: "z" },
+            { text: "Running now", cls: "s r" },
+            { text: r.since ? "since " + osFmtTime(r.since) : "", cls: "d" },
+            { text: "", cls: "u" },
+          ];
+        }
+        if (!r.last) {
+          return [
+            { text: r.name, cls: "z" },
+            { text: pending ? "…" : "No run in last 5+ days", cls: "s n" },
+            { text: "", cls: "d" },
+            { text: "", cls: "u" },
+          ];
+        }
+        const mins = r.last.end ? (r.last.end - r.last.start) / 60000 : 0;
+        return [
+          { text: r.name, cls: "z" },
+          { text: osFmtPastDay(new Date(r.last.start), now), cls: "s" },
+          { text: osFmtTime(r.last.start), cls: "d" },
+          { text: osFmtDur(mins), cls: "u" },
         ];
       })
     );
   }
   getCardSize() {
-    return 2;
+    return 3;
+  }
+}
+
+/* ── Programs: view and edit every watering program ──────────────────────── */
+const OS_DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+
+// Entity-id suffix → role, per domain. First match wins, so the bare "_type"
+// comes after the longer "..._type" suffixes. Repeat / additional start-time
+// entities are deliberately not mapped (not shown).
+const OS_PROGRAM_ROLES = {
+  switch: [
+    ["_program_enabled", "enabled"],
+    ["_program_use_weather", "weather"],
+    ["_enable_date_range", "rangeOn"],
+  ].concat(OS_DAYS.map((d) => ["_" + d + "_enabled", d])),
+  select: [
+    ["_additional_start_time_type", null],
+    ["_start_time_offset_type", "startBase"],
+    ["_time_offset_type", null],
+    ["_restrictions", "restrictions"],
+    ["_type", "type"],
+  ],
+  number: [
+    ["_interval_days", "interval"],
+    ["_starting_in_days", "startingIn"],
+    ["_day_of_month", "dayOfMonth"],
+    ["_start_time_offset", "offset"],
+  ],
+  time: [["_start_time", "start"]],
+  date: [
+    ["_single_run_start_date", "singleDate"],
+    ["_date_range_from_date", "rangeFrom"],
+    ["_date_range_to_date", "rangeTo"],
+  ],
+  text: [["_program_name", "name"]],
+};
+
+// All programs, in controller order: { index, name, ids: {role: entity_id},
+// zones: [{ id, name }] }. Found by the integration's attributes, so entity-id
+// prefixes don't matter. Zones disabled on the controller are left out unless
+// the program still waters them.
+function osPrograms(st) {
+  const progs = {};
+  const durations = [];
+  Object.keys(st).forEach((id) => {
+    const a = st[id].attributes || {};
+    if (a.opensprinkler_type !== "program" || typeof a.index !== "number") return;
+    const p = (progs[a.index] = progs[a.index] || { index: a.index, name: "", ids: {}, zones: [] });
+    if (a.name) p.name = String(a.name).trim();
+    const dom = id.slice(0, id.indexOf("."));
+    const bare = id.replace(/_\d+$/, "");
+    if (dom === "number" && bare.endsWith("_station_duration")) {
+      durations.push([p, id]);
+      return;
+    }
+    const role = (OS_PROGRAM_ROLES[dom] || []).find((r) => bare.endsWith(r[0]));
+    if (role && role[1]) p.ids[role[1]] = id;
+  });
+
+  const smap = osMap(st).station;
+  const stations = Object.keys(smap)
+    .map(Number)
+    .sort((x, y) => x - y)
+    .filter((i) => smap[i].enabled)
+    .map((i) => ({
+      name: String(smap[i].enabled.attributes.name || "").trim().toLowerCase(),
+      on: smap[i].enabled.state === "on",
+    }));
+
+  durations.forEach(([p, id]) => {
+    const fn = String(st[id].attributes.friendly_name || id).replace(/\s+station\s+duration$/i, "");
+    // "<device> <program> <zone>": take the "<device> <program>" part from the
+    // program's enable switch, whose name has the same start.
+    const en = p.ids.enabled && st[p.ids.enabled].attributes.friendly_name;
+    const pre = en ? String(en).replace(/\s+program\s+enabled$/i, "") + " " : "";
+    const name = (pre && fn.indexOf(pre) === 0 ? fn.slice(pre.length) : fn).trim();
+    const pos = stations.findIndex((s) => s.name === name.toLowerCase());
+    if (pos >= 0 && !stations[pos].on && !(parseFloat(st[id].state) > 0)) return;
+    p.zones.push({ id: id, name: name, pos: pos < 0 ? stations.length : pos });
+  });
+
+  return Object.keys(progs)
+    .map((k) => progs[k])
+    .filter((p) => p.ids.enabled)
+    .sort((x, y) => x.index - y.index)
+    .map((p) => {
+      p.zones.sort((x, y) => x.pos - y.pos);
+      return p;
+    });
+}
+
+// One line describing the schedule, e.g.
+// "Every 3 days, next in 2 days · 30 min before sunrise (5:12 AM) · 45 min total".
+function osProgramSummary(st, p) {
+  const val = (role) => (p.ids[role] && st[p.ids[role]] ? st[p.ids[role]].state : "");
+  const num = (role) => parseInt(val(role), 10) || 0;
+  const parts = [];
+  if (val("enabled") !== "on") parts.push("Disabled");
+
+  const type = val("type");
+  if (type === "Weekly") {
+    // For weekly programs starting_in_days holds the weekday bitmask (bit 0 = Mon).
+    const mask = num("startingIn");
+    const days = OS_DAYS.filter((d, i) => mask & (1 << i)).map((d) => d[0].toUpperCase() + d.slice(1, 3));
+    parts.push(days.join(", ") || "No days selected");
+  } else if (type === "Interval") {
+    const s = num("startingIn");
+    const n = num("interval");
+    parts.push(
+      (n === 1 ? "Every day" : "Every " + n + " days") +
+        ", next " + (s === 0 ? "today" : s === 1 ? "tomorrow" : "in " + s + " days")
+    );
+  } else if (type === "Monthly") {
+    parts.push(num("dayOfMonth") ? "Monthly, day " + num("dayOfMonth") : "Monthly, last day");
+  } else if (type === "Single-run") {
+    parts.push("Once, on " + val("singleDate"));
+  } else {
+    parts.push("Schedule unavailable");
+  }
+
+  const t = val("start").split(":");
+  if (t.length > 1) {
+    const clock = osFmtTime(new Date(2000, 0, 1, parseInt(t[0], 10), parseInt(t[1], 10)).getTime());
+    const base = val("startBase");
+    if (base === "Sunrise" || base === "Sunset") {
+      const o = num("offset");
+      const rel = o ? Math.abs(o) + " min " + (o < 0 ? "before " : "after ") : "at ";
+      parts.push(rel + base.toLowerCase() + " (" + clock + ")");
+    } else {
+      parts.push(clock);
+    }
+  }
+  const total = p.zones.reduce((sum, z) => sum + (parseFloat(st[z.id].state) || 0), 0);
+  parts.push(Math.round(total) + " min total");
+  return parts.join("  ·  ");
+}
+
+// Rows for Home Assistant's own entities card, limited to the settings that
+// apply to the current schedule type.
+function osProgramRows(st, p) {
+  const val = (role) => (p.ids[role] && st[p.ids[role]] ? st[p.ids[role]].state : "");
+  const rows = (list) =>
+    list.filter((r) => p.ids[r[0]] && st[p.ids[r[0]]]).map((r) => ({ entity: p.ids[r[0]], name: r[1] }));
+  const zone = (z) => ({ entity: z.id, name: z.name });
+  const type = val("type");
+  const base = val("startBase");
+
+  const schedule = [["enabled", "Program enabled"], ["type", "Schedule type"]];
+  if (type === "Interval") {
+    schedule.push(["interval", "Repeat every (days)"], ["startingIn", "Next run in (days, 0 = today)"]);
+  } else if (type === "Monthly") {
+    schedule.push(["dayOfMonth", "Day of month (0 = last day)"]);
+  } else if (type === "Single-run") {
+    schedule.push(["singleDate", "Run date"]);
+  }
+  schedule.push(["startBase", "Start time based on"]);
+  // Setting the time entity rewrites the start as a fixed clock time, so for
+  // sunrise/sunset programs offer the offset instead.
+  if (base === "Sunrise" || base === "Sunset") schedule.push(["offset", "Offset (min, negative = before)"]);
+  else schedule.push(["start", "Start time"]);
+
+  const more = [
+    ["weather", "Adjust for weather"],
+    ["restrictions", "Odd/even day limit"],
+    ["rangeOn", "Limit to date range"],
+  ];
+  if (val("rangeOn") === "on") more.push(["rangeFrom", "From"], ["rangeTo", "To"]);
+  more.push(["name", "Program name"]);
+
+  return {
+    schedule: rows(schedule),
+    weekly: type === "Weekly",
+    active: p.zones.filter((z) => parseFloat(st[z.id].state) > 0).map(zone),
+    zones: p.zones.map(zone),
+    more: rows(more),
+  };
+}
+
+class OpenSprinklerProgramsCard extends HTMLElement {
+  setConfig(config) {
+    this._config = config || {};
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (this._helpers) {
+      this._safeUpdate();
+    } else if (!this._loading) {
+      // HA's own card factory: gives native, editable entity rows.
+      this._loading = Promise.resolve()
+        .then(() => window.loadCardHelpers())
+        .then((h) => {
+          this._helpers = h;
+          this._safeUpdate();
+        })
+        .catch((err) => osErrorCard(this, "programs-card", err));
+    }
+  }
+
+  _safeUpdate() {
+    try {
+      this._update();
+    } catch (err) {
+      console.error("osd-programs-card error:", err);
+      osErrorCard(this, "programs-card", err);
+      this._wrap = null;
+    }
+  }
+
+  _update() {
+    const st = this._hass.states;
+    const programs = osPrograms(st);
+    if (!this._wrap) {
+      this.innerHTML = `
+        <style>
+          .osp-wrap { display: grid; gap: 16px; padding: 8px; align-items: start;
+                      grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); }
+          .osp-prog { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+          .osp-title { font-weight: 700; font-size: 1.2rem; color: var(--primary-text-color); }
+          .osp-sub, .osp-note { font-size: .85rem; color: var(--secondary-text-color); }
+          .osp-days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+          .osp-day { padding: 12px 0; border: 1px solid var(--divider-color); border-radius: 8px;
+                     font: inherit; font-size: .8rem; font-weight: 700; cursor: pointer;
+                     background: var(--card-background-color); color: var(--primary-text-color); }
+          .osp-day.on { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+          .osp-prog summary { cursor: pointer; padding: 6px 4px; color: var(--secondary-text-color); }
+        </style>
+        <div class="osp-wrap"></div>`;
+      this._wrap = this.querySelector(".osp-wrap");
+      this._blocks = {};
+    }
+
+    const seen = {};
+    programs.forEach((p) => {
+      seen[p.index] = true;
+      let b = this._blocks[p.index];
+      if (!b) {
+        const root = document.createElement("div");
+        root.className = "osp-prog";
+        b = this._blocks[p.index] = { root: root, open: {}, cards: [], days: [] };
+      }
+      const rows = osProgramRows(st, p);
+      // Rebuild only when the set of rows changes, so a value update doesn't
+      // discard what the user is typing.
+      const sig = JSON.stringify([rows, OS_DAYS.map((d) => p.ids[d] || "")]);
+      if (sig !== b.sig) {
+        this._build(b, p, rows);
+        b.sig = sig;
+      }
+      b.title.textContent = p.name || "Program " + (p.index + 1);
+      b.sub.textContent = osProgramSummary(st, p);
+      b.days.forEach((d) => {
+        const on = !!st[d.id] && st[d.id].state === "on";
+        d.el.classList.toggle("on", on);
+        d.el.setAttribute("aria-pressed", String(on));
+      });
+      b.cards.forEach((c) => {
+        c.hass = this._hass;
+      });
+    });
+    Object.keys(this._blocks).forEach((k) => {
+      if (seen[k]) return;
+      this._blocks[k].root.remove();
+      delete this._blocks[k];
+    });
+    programs.forEach((p, i) => {
+      const root = this._blocks[p.index].root;
+      if (this._wrap.children[i] !== root) this._wrap.insertBefore(root, this._wrap.children[i] || null);
+    });
+  }
+
+  _build(b, p, rows) {
+    const div = (cls, text) => {
+      const el = document.createElement("div");
+      el.className = cls;
+      if (text) el.textContent = text;
+      return el;
+    };
+    b.cards = [];
+    b.days = [];
+    const card = (entities, title) => {
+      const cfg = { type: "entities", show_header_toggle: false, entities: entities };
+      if (title) cfg.title = title;
+      const el = this._helpers.createCardElement(cfg);
+      b.cards.push(el);
+      return el;
+    };
+    const fold = (key, label, entities) => {
+      const d = document.createElement("details");
+      d.open = !!b.open[key];
+      d.addEventListener("toggle", () => {
+        b.open[key] = d.open;
+      });
+      const s = document.createElement("summary");
+      s.textContent = label;
+      d.append(s, card(entities));
+      return d;
+    };
+
+    b.title = div("osp-title");
+    b.sub = div("osp-sub");
+    const parts = [b.title, b.sub, card(rows.schedule)];
+    if (rows.weekly) {
+      const days = OS_DAYS.filter((d) => p.ids[d]);
+      if (days.length) {
+        const grid = div("osp-days");
+        days.forEach((d) => {
+          const el = document.createElement("button");
+          el.type = "button";
+          el.className = "osp-day";
+          el.textContent = d[0].toUpperCase() + d.slice(1, 3);
+          el.addEventListener("click", () =>
+            this._hass.callService("switch", "toggle", { entity_id: p.ids[d] })
+          );
+          grid.appendChild(el);
+          b.days.push({ id: p.ids[d], el: el });
+        });
+        parts.push(grid);
+      } else {
+        parts.push(div("osp-note", "To change the days, enable this program's weekday entities (see README)."));
+      }
+    }
+    if (rows.active.length) parts.push(card(rows.active, "Minutes per zone"));
+    if (rows.zones.length) parts.push(fold("zones", "All zones (set to 0 to remove)", rows.zones));
+    if (rows.more.length) parts.push(fold("more", "More settings", rows.more));
+    b.root.replaceChildren(...parts);
+  }
+
+  getCardSize() {
+    return 12;
   }
 }
 
@@ -827,6 +1410,7 @@ customElements.define("osd-status-card", OpenSprinklerStatusCard);
 customElements.define("osd-running-card", OpenSprinklerRunningCard);
 customElements.define("osd-queue-card", OpenSprinklerQueueCard);
 customElements.define("osd-next-card", OpenSprinklerNextCard);
+customElements.define("osd-programs-card", OpenSprinklerProgramsCard);
 customElements.define("osd-toast-watcher", OpenSprinklerToastWatcher);
 
 window.customCards = window.customCards || [];
@@ -850,6 +1434,11 @@ window.customCards.push(
     type: "osd-next-card",
     name: "OpenSprinkler Next Scheduled",
     description: "Computed next run per enabled program",
+  },
+  {
+    type: "osd-programs-card",
+    name: "OpenSprinkler Programs",
+    description: "View and edit every watering program",
   }
 );
 

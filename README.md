@@ -12,6 +12,7 @@ It adapts to your system automatically — zones, programs, schedules, and stati
 
 - **Now tab** — live status chips, Stop-All / Pause, a smooth per-second running countdown with a depleting bar, the upcoming queue with scheduled times, and the next few program runs (computed from each program's schedule).
 - **Manual tab** — run any program once (with zone count + total runtime), and a zone grid: tap to add to the queue for a chosen duration, hold to stop everything and run just that zone. Haptic + a toast confirm each add.
+- **Programs tab** — see and edit every watering program: schedule type, days, start time (fixed, or an offset from sunrise/sunset), minutes per zone, weather adjustment, odd/even limit, date range and name. Only the settings that apply to the program's schedule type are shown. Changes are written to the controller immediately.
 - **Logs tab** — 7-day zone activity graph + run logbook.
 - Pause shows its auto-resume time; paused state is reflected throughout.
 
@@ -82,13 +83,15 @@ Clone the repo somewhere in your Home Assistant `config/` directory
 - **Station count** — the cards scan up to 24 stations (master + 2 expanders) and skip any that don't exist, so no editing is needed for smaller systems. For more than 24, raise `OS_STATIONS` in `www/opensprinkler-dashboard.js`.
 - **Pause** is a fixed 1 hour (`pause_duration: 3600` on the Pause button in the dashboard) — change it there if you prefer a different default.
 - **Next-run** for sunrise/sunset-scheduled programs is approximated from today's resolved start time (drifts ~1 min/day); fixed times are exact.
+- **Weekday buttons** (Programs tab) need the integration's `switch.<program>_monday_enabled` … `_sunday_enabled` entities, which are disabled by default. Enable them under Settings → Devices & services → Entities (show disabled entities). Without them the days are shown but can't be changed.
+- **Changing a program's schedule type** — the controller reuses the same stored day values for every type, so check the days afterwards.
 - `docs/ENTITIES.md` documents the integration's entity naming; the specific program prefix shown there is just an example — the dashboard derives it.
 
 ## Repository layout
 
 ```
 dashboards/opensprinkler.yaml         the Lovelace dashboard
-www/opensprinkler-dashboard.js            custom cards (status/running/queue/next/toast)
+www/opensprinkler-dashboard.js            custom cards (status/running/queue/next/programs/toast)
 packages/opensprinkler_scripts.yaml   run-station helper scripts
 docs/ENTITIES.md                      entity reference
 CLAUDE.md                             architecture & gotchas for contributors

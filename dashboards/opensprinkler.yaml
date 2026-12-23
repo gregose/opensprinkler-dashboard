@@ -505,6 +505,18 @@ views:
 
 
   # ============================================================
+  # PROGRAMS — view and edit each program's schedule and zone minutes.
+  # Changes are written to the controller immediately.
+  # ============================================================
+  - title: Programs
+    path: programs
+    icon: mdi:calendar-edit
+    panel: true
+    cards:
+      - type: custom:osd-programs-card
+
+
+  # ============================================================
   # LOGS
   # ============================================================
 
