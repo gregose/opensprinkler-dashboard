@@ -15,7 +15,7 @@ A real-time, YAML-mode Home Assistant Lovelace dashboard for an OpenSprinkler sy
 
 ## Non-obvious entity facts (hard-won — don't re-derive)
 
-- `number.<prog>_starting_in_days` = **days0 = weekday bitmask** for weekly programs (bit0=Mon … bit6=Sun), *not* days-until-run. `number.<prog>_interval_days` = days1. Interval match: `(calendarDayNumber % days1) == days0`, where `calendarDayNumber = Date.UTC(y,m,d)/86400000` (matches the firmware's local day count).
+- `number.<prog>_starting_in_days` = **days0 = weekday bitmask** for weekly programs (bit0=Mon … bit6=Sun), *not* days-until-run. For **interval** programs it *is* days until the next run, relative to today (0 = today). `number.<prog>_interval_days` = days1. Interval match: `(daysFromToday - days0) % days1 == 0`.
 - `select.<prog>_type` = Weekly/Interval; `select.<prog>_restrictions` = None / Odd Days Only / Even Days Only; `time.<prog>_start_time` = resolved start-of-day (exact for Midnight offset; for Sunrise/Sunset it's today's resolved value, drifting ~1 min/day for future dates).
 - Both `binary_sensor.*_station_running` **and** `sensor.*_station_status` carry `start_time`/`end_time` **even while a station is only queued** (future start). So: queued = `start_time` in the future; running = `start <= now < end`; idle = no `start_time`.
 - `sensor.opensprinkler_last_run` attrs: `last_run_station` (0-based → `S{n+1}`), `last_run_program` (99 = manual, else program index), `last_run_duration` (seconds).

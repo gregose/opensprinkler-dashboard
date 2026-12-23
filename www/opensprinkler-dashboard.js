@@ -251,7 +251,7 @@ function osDetectQueueAdds(hass, prev) {
 // Replicates the firmware's check_day_match to compute a program's next run.
 // Reads the schedule straight from the integration's entities:
 //   select._type (Weekly/Interval), number._starting_in_days (days0 = weekday
-//   bitmask bit0=Mon..bit6=Sun for weekly / remainder for interval),
+//   bitmask bit0=Mon..bit6=Sun for weekly / days until the next run for interval),
 //   number._interval_days (days1), select._restrictions (odd/even),
 //   time._start_time (resolved start-of-day; exact for Midnight, ~1min/day
 //   approximation for Sunrise/Sunset offsets). Validated against Program Preview.
@@ -276,12 +276,8 @@ function osProgramNextRuns(hass, p, now, count) {
     const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + off);
     let match = false;
     if (type === "Interval") {
-      if (days1 > 0) {
-        const epochDay = Math.floor(
-          Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000
-        );
-        match = epochDay % days1 === days0;
-      }
+      // days0 is relative to today (0 = runs today), not an absolute remainder.
+      match = days1 > 0 && off >= days0 && (off - days0) % days1 === 0;
     } else {
       const osWd = (d.getDay() + 6) % 7; // JS Sun=0..Sat=6 → OS Mon=0..Sun=6
       match = (days0 & (1 << osWd)) !== 0;
